@@ -1,36 +1,50 @@
 """节点 H2 的验收（说明书 10.5）。
 
-用临时库跑四组案例：
+用临时库跑五组案例：
 1. 20 条别名完全匹配的问法，行为与节点 H 相同（句子一致，路径是精确命中）。
 2. 20 条不在别名表里的说法，筛后物品正确的比例单独报告；说错位置不超过 1 条。
 3. 第二道筛选：故意写出“在桌子附近”的句子必须被丢掉，改念模板。
-4. 时间词收成区间后的召回，以及清除命令之后向量同步删除。
+4. 时间词收成区间后的召回。
+5. 清除命令之后向量同步删除（recall_vectors）。
+
+场景日期取“今天”，这样“早上/中午/昨天”这些时间词在运行时能和事件对上；
+v1 固定写 2026-11-18，换一天跑就会全部落空。
 
 通过时打印“向量召回通过”。
 """
 
+
+import sys as _sys
+from pathlib import Path as _Path
+_repo = next(p for p in _Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
+if str(_repo / "common") not in _sys.path:
+    _sys.path.insert(0, str(_repo / "common"))
+import nodepath  # noqa: E402, F401
+from paths import REPO_ROOT as _REPO_ROOT  # noqa: E402
+
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
-_repo = next(p for p in Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
-if str(_repo / "common") not in sys.path:
-    sys.path.insert(0, str(_repo / "common"))
-import nodepath  # noqa: E402
-from paths import REPO_ROOT as ROOT  # noqa: E402
-
-import yaml  # noqa: E402
+import yaml
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
-from answer import answer, find_object  # noqa: E402
+from answer import find_object, load_fine_locations, sentence_for_states, speak_time  # noqa: E402
 from ask import ask_once  # noqa: E402
-from memory import apply_event, connect, delete_all, get_state, log_recall  # noqa: E402
+from memory import apply_event, connect, delete_all, get_states  # noqa: E402
 import vec_memory as vec  # noqa: E402
+
+ROOT = _REPO_ROOT
 
 with (ROOT / "config" / "vocab.yaml").open(encoding="utf-8") as handle:
     VOCAB = yaml.safe_load(handle)
+
+TODAY = date.today().isoformat()
+T_1320 = f"{TODAY}T13:20:00"
+T_1321 = f"{TODAY}T13:21:00"
 
 FAILURES = []
 PATH_COUNTS = {}
@@ -45,13 +59,13 @@ def expect(condition, message):
 
 def build_scene(conn):
     """与 replay_demo 同一幕：钥匙放玄关又拿走，眼镜盒被挡住，药盒低分放下。"""
-    apply_event(conn, "2026-11-18T08:12:00", "keys", "entry.cabinet.top", "placed", 0.91, "cam_entry", "")
-    apply_event(conn, "2026-11-18T09:05:00", "glasses_case", "living.coffee.top", "placed", 0.80, "cam_coffee", "")
-    apply_event(conn, "2026-11-18T09:06:00", "glasses_case", "living.coffee.top", "occluded", 0.80, "cam_coffee", "")
-    apply_event(conn, "2026-11-18T11:00:00", "medicine_box", "dining.table.top", "placed", 0.30, "cam_dining", "")
-    apply_event(conn, "2026-11-18T13:20:00", "keys", "entry.cabinet.top", "removed", 0.85, "cam_entry", "")
+    apply_event(conn, f"{TODAY}T08:12:00", "keys", "entry.cabinet.top", "placed", 0.91, "cam_entry", "")
+    apply_event(conn, f"{TODAY}T09:05:00", "glasses_case", "living.coffee.top", "placed", 0.80, "cam_coffee", "")
+    apply_event(conn, f"{TODAY}T09:06:00", "glasses_case", "living.coffee.top", "occluded", 0.80, "cam_coffee", "")
+    apply_event(conn, f"{TODAY}T11:00:00", "medicine_box", "dining.table.top", "placed", 0.30, "cam_dining", "")
+    apply_event(conn, T_1320, "keys", "entry.cabinet.top", "removed", 0.85, "cam_entry", "")
     apply_event(
-        conn, "2026-11-18T13:21:00", "keys", "", "placed", None, "", "",
+        conn, T_1321, "keys", "", "placed", None, "", "",
         source="user_speech", speech_note="已经放进抽屉",
     )
 
@@ -66,6 +80,7 @@ def test_alias_questions(conn):
     """第一组：别名完全匹配的 20 条，行为与节点 H 相同。"""
     print("一、别名完全匹配的 20 条问法")
     last = None
+    fine = load_fine_locations(conn)
     for index, text in enumerate([
         "钥匙在哪", "钥匙串放哪了", "家门钥匙在哪里",
         "眼镜盒呢", "老花镜盒子在哪", "眼镜盒子放哪了",
@@ -82,7 +97,7 @@ def test_alias_questions(conn):
         if early:
             node_h = early
         else:
-            node_h, _ = answer(text, VOCAB, get_state(conn, object_id), last)
+            node_h = sentence_for_states(VOCAB, object_id, get_states(conn, object_id), fine)
         same = reply == node_h
         exact = path == "精确命中"
         expect(same, f"[{index}] {text}：H2 给 {reply!r}，节点 H 给 {node_h!r}")
@@ -148,11 +163,11 @@ def test_non_alias_questions(conn):
         else:
             wrong_object.append(note)
             print(f"  ✗ {note} 召回成 {resolved}")
-        state = get_state(conn, expected)
+        state = get_states(conn, expected)[0] if get_states(conn, expected) else None
         allowed = set()
-        if state and state.get("visual_slot_id"):
+        if state and state.get("slot_id_visual"):
             for slot in VOCAB["slots"]:
-                if slot["id"] == state["visual_slot_id"]:
+                if slot["id"] == state["slot_id_visual"]:
                     allowed.add(slot["canonical_name"])
         if resolved == expected:
             # 召回对了物品却说了别的槽位，才算说错位置。
@@ -183,7 +198,7 @@ def test_second_filter(conn):
                 "object_id": "keys",
                 "slot_id": "entry.cabinet.top",
                 "action": "removed",
-                "ts": "2026-11-18T13:20:00",
+                "ts": T_1320,
                 "source": "visual",
                 "confidence": 0.85,
             },
@@ -193,12 +208,13 @@ def test_second_filter(conn):
     ok, reasons = vec.filter_generated(bad, rows)
     expect(not ok, f"“{bad}”应被丢弃，实际通过")
     print(f"  丢弃理由：{reasons}")
-    template, _ = answer("钥匙在哪", VOCAB, get_state(conn, "keys"), None)
+    fine = load_fine_locations(conn)
+    template = sentence_for_states(VOCAB, "keys", get_states(conn, "keys"), fine)
     fallback = template if not ok else bad
     expect(fallback == template, "生成句被丢弃后应改念模板")
     print(f"  改念模板：{fallback}")
 
-    good = "钥匙最后出现在玄关柜，11月18日 13:20 被拿走了。"
+    good = f"钥匙最后出现在玄关柜，{speak_time(T_1320)} 被拿走了。"
     ok, reasons = vec.filter_generated(good, rows)
     expect(ok, f"只说行内字段的句子不应被丢弃：{reasons}")
 
@@ -219,9 +235,10 @@ def test_time_words(conn):
         ("早上眼镜搁哪了", "眼镜盒最后出现在茶几垫，后来被挡住了，我不能确定还在不在。"),
         (
             "中午钥匙呢",
-            "钥匙最后出现在玄关柜，11月18日 13:20 被拿走了。您在11月18日 13:21说过钥匙放下了。",
+            f"钥匙最后出现在玄关柜，{speak_time(T_1320)} 被拿走了。"
+            f"您在{speak_time(T_1321)}说过钥匙放下了。",
         ),
-        ("昨天放的那个药", "我没有药盒在这个时间段的记录。"),
+        ("昨天药盒放哪了", "我没有药盒在这个时间段的记录。"),
         ("晚上钥匙在哪", "我没有钥匙在这个时间段的记录。"),
     ]
     for text, expected in cases:
@@ -240,11 +257,15 @@ def test_clear_sync():
     print("五、清除同步")
     with tempfile.TemporaryDirectory() as folder:
         conn = connect(Path(folder) / "clear.db")
-        apply_event(conn, "2026-11-18T08:12:00", "keys", "entry.cabinet.top", "placed", 0.91, "cam_entry", "")
+        apply_event(conn, f"{TODAY}T08:12:00", "keys", "entry.cabinet.top", "placed", 0.91, "cam_entry", "")
         vec.prepare(conn)
-        before = conn.execute("SELECT COUNT(*) FROM vec_events").fetchone()[0]
+        before = conn.execute(
+            "SELECT COUNT(*) FROM recall_vectors WHERE kind = 'event'"
+        ).fetchone()[0]
         delete_all(conn, Path(folder) / "evidence")
-        after = conn.execute("SELECT COUNT(*) FROM vec_events").fetchone()[0]
+        after = conn.execute(
+            "SELECT COUNT(*) FROM recall_vectors WHERE kind = 'event'"
+        ).fetchone()[0]
         expect(before == 1 and after == 0, f"清除后向量应删光：清前 {before}，清后 {after}")
         reply, _, _ = ask_once(conn, VOCAB, "钥匙在哪", None)
         expect(reply == "我没有钥匙的记录。", f"清除后应没有记录，实际 {reply!r}")

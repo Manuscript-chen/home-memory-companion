@@ -1,14 +1,40 @@
-# 节点 I 的模型与参数（说明书第 11 节）。
-# 模型目录相对仓库根目录。CPU 上 int8 量化。下载说明见 docs/weights.md。
-# paraformer（中英双语）识别更准，但 sherpa-onnx 2.0.1 的 paraformer 接口
-# 不支持热词偏置；transducer（zipformer-zh）支持，热词文件由 vocab.yaml 生成。
-# 切换 asr_type 后要重跑 voice.py --roundtrip 对照。
+# 节点 I 语音入口的配置（项目说明书.md:896-898、924；计划书 944）。
+# 这里只写“怎么跑”，不写任何“已经通过”的结论。
+# 未裁定项：按键选型 Q-I-02（dev 键仅开发用）、默认识别器 Q-I-03、
+#           提示/故障话术与默认音量语速 Q-I-05。下面不为这些项预选答案。
 
-asr_type: paraformer    # paraformer 或 transducer
-asr_dir: models/asr-paraformer-zh-en
-asr_transducer_dir: models/asr-zipformer-zh-14m
-asr_quant: int8
-tts_dir: models/tts-melo-zh_en
-hotwords_score: 1.5
-sample_rate: 16000
-num_threads: 2
+enabled: true
+sample_rate: 16000          # 识别模型要 16 kHz；合成器自行报采样率
+input_device: null          # null = 系统默认输入设备
+output_device: null         # null = 系统默认输出设备
+
+asr:
+  engine: paraformer        # paraformer | transducer（只有 transducer 吃热词偏置）
+  dir: models/asr-paraformer-zh-en
+  transducer_dir: models/asr-zipformer-zh-14m
+  quant: int8
+  threads: 2                # 项目说明书.md:898
+  hotwords_file: config/hotwords.txt
+  hotwords_score: 1.5       # 项目说明书.md:896 的临时值
+  # config/vocab.yaml 里注明“Q2 未定的残留叫法”的别名不进热词（未确认叫法不进词表）。
+  hotwords_exclude:
+    - 看报纸的眼镜
+
+min_speech_s: 0.30          # 短于这个长度按“没有声音/太短”丢弃，不提交
+max_speech_s: 20.0          # 超过就整段丢弃（半句更糟），阈值可再调
+energy_floor: 0.005         # RMS 低于此值按静音丢弃
+
+tts:
+  dir: models/tts-melo-zh_en
+  speaker: 0
+  speed: 1.0
+
+# 提示与故障候选句。计划书 944：写在 voice/prompts.yaml 并标明尚未批准。
+# 队长 2026-11-29 21:17 裁决：固定在这里，不再建 config/prompts.yaml。
+prompts_file: voice/prompts.yaml
+
+# 开发用输入（Q-I-02 未定，真机按钮/脚踏不在此处预选）
+dev_input:
+  kind: keyboard
+  key: space
+  note: 仅开发级输入；成绩不得写成老人按钮已通过

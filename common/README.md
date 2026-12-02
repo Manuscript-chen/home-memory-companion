@@ -1,10 +1,8 @@
-# 启动时用的两份路径代码
+# 公共路径与隔离守卫（`common/`）
 
 | 文件 | 作用 |
 | --- | --- |
-| `paths.py` | 仓库根、`config/`、`data/`、`models/` 的位置 |
-| `nodepath.py` | 把各节点目录加进 `sys.path`，这样原来的 `from memory import connect` 不用改成带点的包名 |
-
-入口脚本都会先找到 `common/paths.py`，再 `import nodepath`。新的可执行脚本照抄 `demo/run_demo.py` 开头那几行。
-
-这些目录**不是** Python 包：不要加 `__init__.py`。模块名就是文件名，所以两个目录不能有同名的 `.py`。
+| `paths.py` | 仓库根、`config/`、`data/`、`data/acceptance/`、`models/` 等共用路径 |
+| `nodepath.py` | 把仓库根与各节点目录加入 `sys.path`，支持跨节点按模块名导入，同时支持 `voice/` 与 `webapp/` 作为包导入 |
+| `isolation.py` | 隔离路径守卫（`prepare_run` / `assert_isolated`），拦截真实 `data/memory.db` 与 `data/evidence/` |
+| `accept_paths.py` | 严格验收路径守卫，仅放行 `data/acceptance/` 下的隔离路径 |

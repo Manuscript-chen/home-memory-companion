@@ -18,6 +18,7 @@ objects:
   - id: glasses_case
     prompt: eyeglasses case
     canonical_name: 眼镜盒
+    # “看报纸的眼镜”是 Q2 未定的残留叫法，本轮只过录，不删也不加。
     aliases: [眼镜盒, 老花镜盒子, 眼镜盒子, 看报纸的眼镜]
     short_side_m: 0.05
   - id: medicine_box
@@ -25,8 +26,8 @@ objects:
     canonical_name: 药盒
     aliases: [药盒, 药箱, 吃药的盒子]
     short_side_m: 0.05
-  # 下面两件留在口述词表。遥控器在茶几、检测输入 640 时有效像素不足 32。
-  # 医保卡短边够 32，但餐桌这一路已经绑定药盒，首版一路只检测一个类别。
+  # 下面两件留在口述词表。是否进入某一处的检测名单，以该处最远处实拍并写入的
+  # measured_px_far 是否大于等于 32 为准；本轮没有实拍，暂不进入任何一路名单。
   - id: remote_control
     prompt: remote control
     canonical_name: 遥控器

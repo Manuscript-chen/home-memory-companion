@@ -1,37 +1,45 @@
+# v2 采集配置（表 35）。
+# 距离是规划填写值，第 2 周用卷尺实测后修正；本轮没有实拍。
+# measured_px_far 由 tools/calibrate_pixels.py 在第 2 周最远处实拍后写入，本轮不预填，
+# 也不拿 pixel_budget 的公式结果代替实拍值。
 cameras:
   - id: cam_entry
     slot_id: entry.cabinet.top
+    area_name: 玄关
+    # 占位账号：演示可以继续，真机运行前必须换成摄像头上的账号。
     rtsp_sub: rtsp://USER:PASS@192.168.1.21:554/stream2
     rtsp_main: rtsp://USER:PASS@192.168.1.21:554/stream1
     width: 2560
     height: 1440
     fov_deg: 60
-    distance_m: 0.6
+    distance_near_m: 0.5
+    distance_far_m: 1.5
     imgsz: 1280
     fps: 5
-    slot_fill: 1.0
     objects: [keys]
   - id: cam_coffee
     slot_id: living.coffee.top
+    area_name: 客厅
     rtsp_sub: rtsp://USER:PASS@192.168.1.22:554/stream2
     rtsp_main: rtsp://USER:PASS@192.168.1.22:554/stream1
     width: 2560
     height: 1440
     fov_deg: 60
-    distance_m: 0.8
+    distance_near_m: 0.8
+    distance_far_m: 2.0
     imgsz: 640
     fps: 5
-    slot_fill: 1.0
     objects: [glasses_case]
   - id: cam_dining
     slot_id: dining.table.top
+    area_name: 餐厅
     rtsp_sub: rtsp://USER:PASS@192.168.1.23:554/stream2
     rtsp_main: rtsp://USER:PASS@192.168.1.23:554/stream1
     width: 2560
     height: 1440
     fov_deg: 60
-    distance_m: 0.8
+    distance_near_m: 0.8
+    distance_far_m: 2.0
     imgsz: 640
     fps: 5
-    slot_fill: 1.0
     objects: [medicine_box]

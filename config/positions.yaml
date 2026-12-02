@@ -1,0 +1,41 @@
+# 位置信息文件（表 36）。字段名与库内 positions 表相同。
+# 本轮：位置登记可先填区域、角落说明与回答用名称；安装高度、俯角、现场照片、
+# 细位置说明三项（fine_location_*）留空，等第 2 周安装与确认后写入，不预填假值。
+# 已确认的细位置三项必须同时给；未确认时文件与库都不出现提议内容。
+positions:
+  - slot_id: entry.cabinet.top
+    cam_id: cam_entry
+    area_name: 玄关
+    install_corner: ""
+    install_height_m: null
+    tilt_deg: null
+    coverage_note: 一路覆盖玄关柜柜面及柜前一小片地面。
+    install_photo_path: ""
+    answer_place_name: 玄关柜
+    fine_location_text: ""
+    fine_location_confirmed_at: ""
+    fine_location_confirmed_by: ""
+  - slot_id: living.coffee.top
+    cam_id: cam_coffee
+    area_name: 客厅
+    install_corner: ""
+    install_height_m: null
+    tilt_deg: null
+    coverage_note: 一路覆盖茶几垫所在的一片区域。
+    install_photo_path: ""
+    answer_place_name: 茶几垫
+    fine_location_text: ""
+    fine_location_confirmed_at: ""
+    fine_location_confirmed_by: ""
+  - slot_id: dining.table.top
+    cam_id: cam_dining
+    area_name: 餐厅
+    install_corner: ""
+    install_height_m: null
+    tilt_deg: null
+    coverage_note: 一路覆盖餐桌垫所在的一片区域。
+    install_photo_path: ""
+    answer_place_name: 餐桌垫
+    fine_location_text: ""
+    fine_location_confirmed_at: ""
+    fine_location_confirmed_by: ""

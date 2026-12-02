@@ -1,11 +1,13 @@
+# 房间提醒列表只用于提醒安装范围，检查脚本不因房间名失败。
 rooms_without_camera: [bedroom, bathroom]
+# 每一路摄像头覆盖一片区域，不再写成只含一块很小的固定台面。
 cameras:
   - id: cam_entry
     physical_mask: true
-    note: 画面只含玄关柜台面。柜台以外用胶带挡住，并保存一张能看见胶带的照片。
+    note: 一路覆盖玄关柜所在的一片区域。柜台以外和通往其他房间的画面用胶带挡住，并保存一张能看见胶带的照片。
   - id: cam_coffee
     physical_mask: true
-    note: 画面只含茶几垫。能看见卧室门或走廊时，用胶带挡住那一块。
+    note: 一路覆盖茶几垫所在的一片区域。能看见卧室门或走廊时，用胶带挡住那一块，并保存一张能看见胶带的照片。
   - id: cam_dining
     physical_mask: true
-    note: 画面只含餐桌垫。
+    note: 一路覆盖餐桌垫所在的一片区域。桌子以外和通往其他房间的画面用胶带挡住，并保存一张能看见胶带的照片。

@@ -13,6 +13,10 @@ env/
 .eggs/
 dist/
 build/
+build_assets/
+pip-*
+tmp*
+*torchinductor*
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -22,6 +26,7 @@ build/
 .vscode/
 *.swp
 *~
+~$*
 .DS_Store
 Thumbs.db
 
@@ -46,8 +51,7 @@ models/*
 *.msi
 *.whl
 
-# --- 运行时数据：数据库、证据照片、语音试听 ---
-# 程序会自己创建 data/。证据 jpg 超过 72 小时由程序删除，事件行留在库里。
+# --- 运行时数据：数据库、证据照片、隔离验收产物、语音试听 ---
 data/
 *.db
 *.db-shm
@@ -55,6 +59,7 @@ data/
 *.sqlite
 *.sqlite3
 *.wav
+webapp/screenshots/
 
 # --- 实验产物（脚本在 experiments/，输出不要提交）---
 experiments/results/

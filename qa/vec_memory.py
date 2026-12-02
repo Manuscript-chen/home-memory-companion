@@ -1,29 +1,58 @@
-"""节点 H2：问句向量化与回答筛选（说明书第 10 节）。
+"""节点 H2：问句向量化与回答筛选（说明书第 10 节 /《实施规格-v2》第 4 节）。
 
 只嵌入由数据库字段拼出来的规范句，不嵌入画面，也不嵌入模型写的日记。
 问句和记忆句用同一个中文嵌入模型，保证同一空间。
-向量与 events.id 存在 SQLite 向量扩展 sqlite-vec 的 vec_events 里。
-第一道筛检索结果在生成之前；第二道筛生成结果只对模型句子执行，模板句天然通过。
 
-模型签名（目录名 + 权重修改时间 + 维度）变化会清空向量，由 prepare 重建。
+向量行写在 `recall_vectors`（表 44）：
+
+- `kind = event`：一行对应 `events` 的一行，`event_id` 指回去；
+- `kind = alias`：一行一个登记叫法，只贡献物品 id，位置回当前状态行或事件行。
+
+`embedding` 列存 float32 BLOB；句子和问句都已归一化，查的时候在本地算点积
+（即余弦相似度），不再依赖 sqlite-vec。这样只装嵌入模型就能用。
+
+旧 `vec_events` 的处理（二选一，本版选“忽略并重建”）：不逐行搬运旧向量；
+`prepare` 在模型签名变化或首次运行时从 `events` 全量重建 `recall_vectors`，
+成功后才删除旧的 `vec_events` / `alias_vec` / `vec_meta`。模型不可用时旧表
+原样保留，不会出现两套向量同时被读的情况。
+
+开关 `enabled` 为假时：提问和写事件都不做向量计算；不写新行，也不删旧行。
+重新打开后，`prepare` 补齐缺的事件行，并把叫法行刷新成当前词表。
+
+模型签名（目录名 + 权重修改时间 + 维度）变化时重建全部向量。
 """
 
-import sys
+
+import sys as _sys
+from pathlib import Path as _Path
+_repo = next(p for p in _Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
+if str(_repo / "common") not in _sys.path:
+    _sys.path.insert(0, str(_repo / "common"))
+import nodepath  # noqa: E402, F401
+from paths import REPO_ROOT as _REPO_ROOT  # noqa: E402
+
+import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 
-_repo = next(p for p in Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
-if str(_repo / "common") not in sys.path:
-    sys.path.insert(0, str(_repo / "common"))
-import nodepath  # noqa: E402
-from paths import REPO_ROOT as ROOT  # noqa: E402
+import numpy as np
+import yaml
 
-import sqlite3  # noqa: E402
-from datetime import datetime, timedelta  # noqa: E402
+from answer import NO_RECORD, _clean, speak_time
 
-import numpy as np  # noqa: E402
-import yaml  # noqa: E402
+ROOT = _REPO_ROOT
 
-from answer import NO_RECORD, _clean, speak_time  # noqa: E402
+ACTION_WORDS = {
+    "placed": "放下",
+    "removed": "拿走",
+    "occluded": "挡住",
+    "unseparated": "尚未分开",
+}
+SOURCE_WORDS = {"visual": "摄像头", "user_speech": "口述"}
+
+_VOCAB = None
+_EMBEDDER = None
+_WARNED = {"warned": False}
 
 
 def _load(path):
@@ -37,11 +66,14 @@ def recall_config():
 
 RECALL = recall_config()
 
-ACTION_WORDS = {"placed": "放下", "removed": "拿走", "occluded": "挡住", "conflict": "同时出现"}
-SOURCE_WORDS = {"visual": "摄像头", "user_speech": "口述"}
 
-_VOCAB = None
-_EMBEDDER = None
+def recall_enabled():
+    """开关为假时，提问和写事件都不做向量计算。非法值按关处理。"""
+    return RECALL.get("enabled") is True
+
+
+def embedding_dim():
+    return int(RECALL.get("embedding_dim") or RECALL.get("dim") or 512)
 
 
 def vocab():
@@ -64,8 +96,11 @@ class Embedder:
 
     def __init__(self):
         self._model = None
-        self.dim = int(RECALL.get("dim", 512))
         self.prefix = str(RECALL.get("query_prefix") or "")
+
+    @property
+    def dim(self):
+        return embedding_dim()
 
     @property
     def model_dir(self):
@@ -91,7 +126,12 @@ class Embedder:
         if query and self.prefix:
             texts = [self.prefix + str(t) for t in texts]
         vec = model.encode(list(texts), normalize_embeddings=True)
-        return np.asarray(vec, dtype=np.float32)
+        vec = np.asarray(vec, dtype=np.float32)
+        if vec.ndim == 2 and vec.shape[1] != self.dim:
+            raise RuntimeError(
+                f"嵌入维度 {vec.shape[1]} 与 recall.yaml 的 embedding_dim={self.dim} 不一致"
+            )
+        return vec
 
     def encode_one(self, text, query=False):
         return self.encode([text], query=query)[0]
@@ -104,51 +144,95 @@ def embedder():
     return _EMBEDDER
 
 
-def _blob(vec):
-    import sqlite_vec
-
-    return sqlite_vec.serialize_float32(np.ascontiguousarray(vec, dtype=np.float32))
-
-
-def load_vec_extension(conn):
-    conn.enable_load_extension(True)
-    import sqlite_vec
-
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
+def _warn_vector(exc):
+    if _WARNED["warned"]:
+        return
+    _WARNED["warned"] = True
+    print(f"向量索引未写入（{exc}）。问答仍可用，但召回降级为精确匹配。")
 
 
-def ensure_vec(conn, emb=None):
-    """建表。模型签名变化时清空向量并返回 True，等待 prepare 重建。"""
-    load_vec_extension(conn)
-    dim = int(RECALL.get("dim", 512))
-    conn.execute(
-        f"CREATE VIRTUAL TABLE IF NOT EXISTS vec_events USING "
-        f"vec0(embedding float[{dim}] distance_metric=cosine)"
-    )
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS alias_vec (
-             alias TEXT PRIMARY KEY,
-             object_id TEXT NOT NULL,
-             embedding BLOB NOT NULL,
-             updated_at TEXT NOT NULL
-           )"""
-    )
-    conn.execute("CREATE TABLE IF NOT EXISTS vec_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.commit()
-    if emb is None:
-        return False
-    sig = emb.signature()
-    row = conn.execute("SELECT value FROM vec_meta WHERE key = 'model_sig'").fetchone()
-    if row is None or row[0] != sig:
-        conn.execute("DELETE FROM vec_events")
-        conn.execute("DELETE FROM alias_vec")
+def _blob(vector):
+    return np.ascontiguousarray(vector, dtype=np.float32).tobytes()
+
+
+def _from_blob(blob):
+    return np.frombuffer(blob, dtype=np.float32)
+
+
+def _meta_get(conn, key):
+    try:
+        row = conn.execute("SELECT value FROM session WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return None if row is None else row[0]
+
+
+def _meta_set(conn, key, value):
+    try:
         conn.execute(
-            "INSERT OR REPLACE INTO vec_meta (key, value) VALUES ('model_sig', ?)", (sig,)
+            """INSERT INTO session (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (key, value),
         )
-        conn.commit()
-        return True
-    return False
+    except sqlite3.OperationalError:
+        return
+    conn.commit()
+
+
+def ensure_store(conn):
+    """确保 recall_vectors（表 44）和索引存在。memory.connect 已建表，这里兜底。"""
+    from memory import RECALL_VECTORS_SQL
+
+    conn.execute(RECALL_VECTORS_SQL)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS recall_vectors_event "
+        "ON recall_vectors(event_id) WHERE kind = 'event'"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS recall_vectors_alias "
+        "ON recall_vectors(object_id, source_text) WHERE kind = 'alias'"
+    )
+    conn.commit()
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _write_vector(conn, kind, event_id, object_id, instance_id, source_text, vector):
+    blob = _blob(vector)
+    now = _now()
+    if kind == "event":
+        updated = conn.execute(
+            """UPDATE recall_vectors
+               SET object_id = ?, instance_id = ?, source_text = ?,
+                   embedding = ?, created_at = ?
+               WHERE kind = 'event' AND event_id = ?""",
+            (object_id, instance_id, source_text, blob, now, event_id),
+        ).rowcount
+        if not updated:
+            conn.execute(
+                """INSERT INTO recall_vectors
+                   (kind, event_id, object_id, instance_id, source_text,
+                    embedding, created_at)
+                   VALUES ('event', ?, ?, ?, ?, ?, ?)""",
+                (event_id, object_id, instance_id, source_text, blob, now),
+            )
+    else:
+        updated = conn.execute(
+            """UPDATE recall_vectors
+               SET embedding = ?, created_at = ?
+               WHERE kind = 'alias' AND object_id = ? AND source_text = ?""",
+            (blob, now, object_id, source_text),
+        ).rowcount
+        if not updated:
+            conn.execute(
+                """INSERT INTO recall_vectors
+                   (kind, event_id, object_id, instance_id, source_text,
+                    embedding, created_at)
+                   VALUES ('alias', NULL, ?, NULL, ?, ?, ?)""",
+                (object_id, source_text, blob, now),
+            )
 
 
 def _as_dict(row):
@@ -175,97 +259,213 @@ def canonical_sentence(row, v=None):
     return "，".join(parts) + "。"
 
 
-def index_event_row(conn, event_id, ts, object_id, slot_id, action, source, emb=None):
-    """apply_event 插入成功后调用。失败抛给调用方决定是否降级。"""
-    emb = emb or embedder()
-    ensure_vec(conn)
-    sentence = canonical_sentence(
-        {
+def _event_row(conn, event_id):
+    return conn.execute(
+        """SELECT id, ts, object_id, instance_id, slot_id, action, source,
+                  confidence, evidence_path
+           FROM events WHERE id = ?""",
+        (event_id,),
+    ).fetchone()
+
+
+def index_event_row(
+    conn,
+    event_id,
+    ts=None,
+    object_id=None,
+    slot_id=None,
+    action=None,
+    source=None,
+    emb=None,
+):
+    """apply_event 提交后调用。签名保持 `(conn, event_id)`，旧七参调用也接受。
+
+    - 开关关闭：不写新行，不删旧行，直接返回。
+    - 依赖缺失（模型/扩展）：只警告一次，写事件仍然成功。
+    """
+    if not recall_enabled():
+        return None
+    row = _event_row(conn, event_id)
+    if row is None:
+        if ts is None or object_id is None:
+            raise KeyError(f"events 里没有 id={event_id} 的行")
+        row = {
+            "id": event_id,
             "ts": ts,
             "object_id": object_id,
-            "slot_id": slot_id,
+            "instance_id": 1,
+            "slot_id": slot_id or "",
             "action": action,
             "source": source,
+            "confidence": None,
+            "evidence_path": "",
         }
-    )
-    conn.execute(
-        "INSERT OR REPLACE INTO vec_events (rowid, embedding) VALUES (?, ?)",
-        (event_id, _blob(emb.encode_one(sentence))),
+    emb = emb or embedder()
+    sentence = canonical_sentence(row)
+    try:
+        vector = emb.encode_one(sentence)
+    except Exception as exc:  # 模型或依赖缺失：按开关打开但未装好的降级处理
+        _warn_vector(exc)
+        return None
+    ensure_store(conn)
+    _write_vector(
+        conn,
+        "event",
+        event_id,
+        row["object_id"],
+        row["instance_id"],
+        sentence,
+        vector,
     )
     conn.commit()
+    return event_id
 
 
 def build_alias_index(conn, v=None, emb=None):
-    """每个别名单独一条短向量，指向物品 id。没有登记的说法不进索引。"""
+    """每个别名单独一条短向量，指向物品 id。没有登记的说法不进索引。
+
+    开关关闭时不刷新（不删旧行）。
+    """
+    if not recall_enabled():
+        return 0
     v = v or vocab()
     emb = emb or embedder()
-    ensure_vec(conn)
-    conn.execute("DELETE FROM alias_vec")
+    ensure_store(conn)
     items = []
     for obj in v["objects"]:
         for alias in obj["aliases"]:
             if alias:
                 items.append((alias, obj["id"]))
+    conn.execute("DELETE FROM recall_vectors WHERE kind = 'alias'")
     if items:
         vecs = emb.encode([alias for alias, _ in items])
-        now = datetime.now().isoformat(timespec="seconds")
-        conn.executemany(
-            "INSERT OR REPLACE INTO alias_vec (alias, object_id, embedding, updated_at)"
-            " VALUES (?, ?, ?, ?)",
-            [(alias, object_id, _blob(vec), now) for (alias, object_id), vec in zip(items, vecs)],
-        )
+        for (alias, object_id), vector in zip(items, vecs):
+            _write_vector(conn, "alias", None, object_id, None, alias, vector)
     conn.commit()
     return len(items)
 
 
 def rebuild_index(conn, v=None, emb=None):
     """从 events 表全量重建事件向量和别名向量。幂等，模型换了之后调用。"""
+    if not recall_enabled():
+        return (0, 0)
     v = v or vocab()
     emb = emb or embedder()
-    ensure_vec(conn, emb)
+    ensure_store(conn)
     rows = conn.execute(
-        "SELECT id, ts, object_id, slot_id, action, source FROM events ORDER BY id"
+        """SELECT id, ts, object_id, instance_id, slot_id, action, source
+           FROM events ORDER BY id"""
     ).fetchall()
-    conn.execute("DELETE FROM vec_events")
+    conn.execute("DELETE FROM recall_vectors")
     if rows:
         sentences = [canonical_sentence(row, v) for row in rows]
         vecs = emb.encode(sentences)
-        conn.executemany(
-            "INSERT OR REPLACE INTO vec_events (rowid, embedding) VALUES (?, ?)",
-            [(row["id"], _blob(vec)) for row, vec in zip(rows, vecs)],
-        )
+        for row, sentence, vector in zip(rows, sentences, vecs):
+            _write_vector(
+                conn,
+                "event",
+                row["id"],
+                row["object_id"],
+                row["instance_id"],
+                sentence,
+                vector,
+            )
     conn.commit()
     aliases = build_alias_index(conn, v, emb)
+    _meta_set(conn, "recall_model_sig", emb.signature())
+    _drop_legacy(conn)
     return len(rows), aliases
 
 
+def _drop_legacy(conn):
+    """旧 vec_events 一次性清掉：向量已经按 events 重建进 recall_vectors。"""
+    for table in ("vec_events", "alias_vec", "vec_meta"):
+        try:
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+        except sqlite3.OperationalError:
+            # 没装 sqlite-vec 时虚表可能删不掉；旧表不再被读取，留着不影响。
+            pass
+    conn.commit()
+
+
+def _fill_missing(conn, emb):
+    """重开开关后补缺：事件行和叫法行按当前 events / 词表补齐。"""
+    filled = 0
+    missing = conn.execute(
+        """SELECT id FROM events
+           WHERE id NOT IN (SELECT event_id FROM recall_vectors WHERE kind = 'event')
+           ORDER BY id"""
+    ).fetchall()
+    if missing:
+        rows = [
+            _event_row(conn, row[0]) for row in missing
+        ]
+        sentences = [canonical_sentence(row) for row in rows]
+        vecs = emb.encode(sentences)
+        for row, sentence, vector in zip(rows, sentences, vecs):
+            _write_vector(
+                conn,
+                "event",
+                row["id"],
+                row["object_id"],
+                row["instance_id"],
+                sentence,
+                vector,
+            )
+        filled += len(rows)
+
+    v = vocab()
+    wanted = {
+        (obj["id"], alias)
+        for obj in v["objects"]
+        for alias in obj["aliases"]
+        if alias
+    }
+    stored = {
+        (row["object_id"], row["source_text"])
+        for row in conn.execute(
+            "SELECT object_id, source_text FROM recall_vectors WHERE kind = 'alias'"
+        ).fetchall()
+    }
+    if wanted != stored:
+        build_alias_index(conn, v, emb)
+    conn.commit()
+    return filled, len(wanted)
+
+
 def prepare(conn):
-    """查询前调用。签名变化或向量缺失时重建，平时只做一次空表检查。"""
+    """查询前调用。签名变化或首次运行时重建；平时只补缺。
+
+    返回 (事件行数, 叫法行数) 或 None。开关关闭时返回 None，不做任何写操作。
+    """
+    if not recall_enabled():
+        return None
     emb = embedder()
-    changed = ensure_vec(conn, emb)
-    if changed:
+    signature = emb.signature()
+    if signature == "missing":
+        raise RuntimeError(f"嵌入模型不可用：{emb.model_dir}")
+    ensure_store(conn)
+    if _meta_get(conn, "recall_model_sig") != signature:
         return rebuild_index(conn, emb=emb)
-    empty = conn.execute("SELECT rowid FROM vec_events LIMIT 1").fetchone() is None
-    events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    aliases = conn.execute("SELECT COUNT(*) FROM alias_vec").fetchone()[0]
-    if (events > 0 and empty) or aliases == 0:
-        return rebuild_index(conn, emb=emb)
-    return None
+    _drop_legacy(conn)
+    return _fill_missing(conn, emb)
 
 
 def delete_event_vectors(conn, event_ids):
-    ensure_vec(conn)
+    ensure_store(conn)
     for event_id in event_ids:
-        conn.execute("DELETE FROM vec_events WHERE rowid = ?", (event_id,))
+        conn.execute(
+            "DELETE FROM recall_vectors WHERE kind = 'event' AND event_id = ?",
+            (event_id,),
+        )
     conn.commit()
 
 
 def clear_vectors(conn):
     """清除命令或删除事件时，向量一起删。"""
     try:
-        ensure_vec(conn)
-        conn.execute("DELETE FROM vec_events")
-        conn.execute("DELETE FROM alias_vec")
+        ensure_store(conn)
+        conn.execute("DELETE FROM recall_vectors")
         conn.commit()
     except (ImportError, sqlite3.OperationalError, AttributeError):
         pass
@@ -278,7 +478,7 @@ def _hm(text):
 
 def parse_time_range(text, now=None):
     """把“早上、昨天早上”收成时间区间。返回 (start, end) 的 ISO 字符串或 None。"""
-    words = RECALL.get("time_words", {})
+    words = RECALL.get("time_lexicon", RECALL.get("time_words", {})) or {}
     day_word = None
     hour_word = None
     for word in sorted(words, key=len, reverse=True):
@@ -309,20 +509,25 @@ def has_time_word(text):
     return parse_time_range(text) is not None
 
 
-def _event_row(conn, event_id):
+def _event_vectors(conn, time_range=None):
+    """recall_vectors 里的事件行，带上 events 的字段。"""
+    sql = """SELECT v.event_id, v.embedding, e.ts, e.object_id, e.instance_id,
+                    e.slot_id, e.action, e.source, e.confidence, e.evidence_path
+             FROM recall_vectors v JOIN events e ON e.id = v.event_id
+             WHERE v.kind = 'event'"""
+    args = ()
+    if time_range:
+        sql += " AND e.ts >= ? AND e.ts < ?"
+        args = tuple(time_range)
+    sql += " ORDER BY e.ts DESC"
+    return conn.execute(sql, args).fetchall()
+
+
+def _alias_vectors(conn):
     return conn.execute(
-        """SELECT id, ts, object_id, slot_id, action, source, confidence, evidence_path
-           FROM events WHERE id = ?""",
-        (event_id,),
-    ).fetchone()
-
-
-def _alias_sims(conn, qvec):
-    out = []
-    for row in conn.execute("SELECT alias, object_id, embedding FROM alias_vec").fetchall():
-        vec = np.frombuffer(row["embedding"], dtype=np.float32)
-        out.append(("alias", float(vec @ qvec), {"object_id": row["object_id"], "alias": row["alias"]}))
-    return out
+        """SELECT object_id, source_text, embedding FROM recall_vectors
+           WHERE kind = 'alias'"""
+    ).fetchall()
 
 
 def recall_question(conn, question, time_range=None, v=None, emb=None, now=None):
@@ -332,40 +537,37 @@ def recall_question(conn, question, time_range=None, v=None, emb=None, now=None)
     前两名物品 id 不同才提问。同一物品的两行分差再小也不提问，
     否则问句会退化成“你是说钥匙，还是钥匙”，答案也不受影响。
     """
+    if not recall_enabled():
+        return {"verdict": "none", "rows": [], "time_range": time_range}
     v = v or vocab()
     emb = emb or embedder()
-    ensure_vec(conn)
+    ensure_store(conn)
     top_k = int(RECALL.get("top_k", 5))
-    min_sim = float(RECALL.get("min_sim", 0.55))
+    min_sim = float(RECALL.get("score_floor", 0.55))
     qvec = emb.encode_one(question, query=True)
-    candidates = []
-    if time_range:
-        rows = conn.execute(
-            """SELECT id, ts, object_id, slot_id, action, source, confidence, evidence_path
-               FROM events WHERE ts >= ? AND ts < ? ORDER BY ts DESC""",
-            time_range,
-        ).fetchall()
-        scored = []
-        for row in rows:
-            stored = conn.execute(
-                "SELECT embedding FROM vec_events WHERE rowid = ?", (row["id"],)
-            ).fetchone()
-            if stored is None:
-                continue
-            vec = np.frombuffer(stored[0], dtype=np.float32)
-            scored.append((float(vec @ qvec), row))
-        scored.sort(key=lambda item: -item[0])
-        candidates = [("event", sim, dict(row)) for sim, row in scored[:top_k]]
-    else:
-        for hit in conn.execute(
-            "SELECT rowid, distance FROM vec_events WHERE embedding MATCH ? AND k = ?",
-            (_blob(qvec), top_k),
-        ).fetchall():
-            row = _event_row(conn, hit["rowid"])
-            if row is None:
-                continue
-            candidates.append(("event", 1.0 - float(hit["distance"]), dict(row)))
-    candidates += _alias_sims(conn, qvec)
+
+    scored = []
+    for row in _event_vectors(conn, time_range):
+        sim = float(_from_blob(row["embedding"]) @ qvec)
+        payload = {
+            "id": row["event_id"],
+            "ts": row["ts"],
+            "object_id": row["object_id"],
+            "instance_id": row["instance_id"],
+            "slot_id": row["slot_id"],
+            "action": row["action"],
+            "source": row["source"],
+            "confidence": row["confidence"],
+            "evidence_path": row["evidence_path"],
+        }
+        scored.append(("event", sim, payload))
+    scored.sort(key=lambda item: -item[1])
+    candidates = scored[:top_k]
+    for row in _alias_vectors(conn):
+        sim = float(_from_blob(row["embedding"]) @ qvec)
+        candidates.append(
+            ("alias", sim, {"object_id": row["object_id"], "alias": row["source_text"]})
+        )
     candidates.sort(key=lambda item: -item[1])
     if not candidates:
         return {"verdict": "none", "rows": [], "time_range": time_range}
@@ -381,7 +583,7 @@ def recall_question(conn, question, time_range=None, v=None, emb=None, now=None)
         if kind == "event" and slot_id and slot_id not in valid_slots:
             continue
         kept.append((kind, sim, payload))
-    # 筛 3：相似度低于 0.55 的丢掉。
+    # 筛 3：相似度低于 score_floor（临时初值 0.55）的丢掉。
     kept = [item for item in kept if item[1] >= min_sim]
     if not kept:
         return {"verdict": "none", "rows": [], "time_range": time_range}
@@ -410,12 +612,12 @@ def answer_rows_for_recall(result, v=None):
             for kind, sim, payload in result["rows"]
             if kind == "event" and payload["object_id"] == object_id
         ),
-        key=lambda row: row["ts"],
+        key=lambda row: (row["ts"], row.get("instance_id") or 1),
     )
     return object_id, event_rows
 
 
-def event_row_sentence(row, v=None):
+def event_row_sentence(row, v=None, fine_locations=None):
     """用事件行自己的字段填模板，不查当前状态。视觉行走节点 H 的表。"""
     row = _as_dict(row)
     v = v or vocab()
@@ -439,7 +641,7 @@ def event_row_sentence(row, v=None):
         "ts": row.get("ts"),
         "confidence": row.get("confidence"),
     }
-    return _visual_sentence(name, visual, v)
+    return _visual_sentence(name, visual, v, fine_locations)
 
 
 def filter_generated(sentence, rows, v=None):

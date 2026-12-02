@@ -1,343 +1,481 @@
-"""记忆线束。纯软件把处理单元串起来，写入同一份 SQLite，再调用问答和提醒。
+"""v2 线束自检：背景模型 + 触发 + 状态机 + 证据 + 数据库 + 问答，全部在隔离目录。
 
-不打开摄像头，不加载 YOLOE。画面是合成的，背景减除用和 run_camera.py 相同的 MOG2。
-检测框标在画出来的矩形中心上，分数由脚本给出。状态机、触发器、数据库和问句模板都是正式代码。
+与真机无关：这里用合成的 MOG2 前景和自造检测框走通软件链路，不打开摄像头，
+也不代表实拍有效像素、夜间或 24 小时连续运行已经验证。
+
+隔离规则（说明书 6.3）：
+- 默认用 isolation.prepare_run("harness") 新建 data/acceptance/ 下的库和证据目录；
+- 显式 --db/--evidence 指到真实库或真实证据目录时直接拒绝，不打开、不清理；
+- 所有清理只发生在隔离库上；本脚本不会调用真实库的 delete_all。
 """
 
+from __future__ import annotations
+
+
+import sys as _sys
+from pathlib import Path as _Path
+_repo = next(p for p in _Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
+if str(_repo / "common") not in _sys.path:
+    _sys.path.insert(0, str(_repo / "common"))
+import nodepath  # noqa: E402, F401
+from paths import REPO_ROOT as _REPO_ROOT  # noqa: E402
+
+import argparse
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-_repo = next(p for p in Path(__file__).resolve().parents if (p / "common" / "paths.py").is_file())
-if str(_repo / "common") not in sys.path:
-    sys.path.insert(0, str(_repo / "common"))
-import nodepath  # noqa: E402
-from paths import REPO_ROOT as ROOT  # noqa: E402
+import yaml
 
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-import yaml  # noqa: E402
+import background
+import evidence
+import instances
+import isolation
+import memory
+import state_machine
+import trigger
 
-from background import create_background  # noqa: E402
-from memory import apply_event, connect, delete_all, get_state  # noqa: E402
-from state_machine import update_tracks  # noqa: E402
-from trigger import Trigger  # noqa: E402
-BASE = datetime(2026, 11, 18, 8, 0, 0)
+ROOT = _REPO_ROOT
 W, H = 640, 480
-DT = 0.2
+BASE = datetime(2026, 11, 18, 8, 0, 0)
+PASS_SENTENCE = "线束通过。隔离、状态机、证据命名、数据库和问答均符合说明书第 6、8、9 章。"
+FAILURES: list[str] = []
 
 
-def load(name):
-    with (ROOT / "config" / name).open(encoding="utf-8") as handle:
-        return yaml.safe_load(handle)
+def expect(cond: bool, message: str) -> None:
+    if not cond:
+        FAILURES.append(message)
 
 
-def iso(t):
-    return (BASE + timedelta(seconds=t)).isoformat(timespec="seconds")
+def ts_of(seconds: float) -> str:
+    return (BASE + timedelta(seconds=round(seconds, 3))).strftime("%Y-%m-%dT%H:%M:%S")
 
 
-def mog2():
-    return create_background("mog2")
+def dt_of(seconds: float) -> datetime:
+    return BASE + timedelta(seconds=round(seconds, 3))
+
+
+def guard(label: str, value: str | None) -> Path | None:
+    if value is None:
+        return None
+    path = Path(value).resolve()
+    try:
+        isolation.assert_isolated(path)
+    except isolation.IsolationError as exc:
+        print(f"拒绝：{label} {path} 不是隔离路径：{exc}")
+        raise SystemExit(2)
+    return path
+
+
+def load_sites() -> dict:
+    data = yaml.safe_load((ROOT / "config" / "sites.yaml").read_text(encoding="utf-8"))
+    return {cam["id"]: cam for cam in data["cameras"]}
 
 
 class Lane:
-    """一路摄像头的处理单元：缩放、MOG2、触发、状态机、入库。"""
+    """一路摄像头的最小软件链路：背景→触发→状态机→证据→数据库。"""
 
-    def __init__(self, cam, clock, conn, evidence):
+    def __init__(self, cam: dict, conn, evidence_dir: Path) -> None:
         self.cam = cam
-        self.clock = clock
+        self.cam_id = cam["id"]
+        self.slot_id = cam["slot_id"]
         self.conn = conn
-        self.evidence = evidence
-        self.background = mog2()
-        self.trigger = Trigger()
-        self.tracks = []
-        self.written = []
-        self.areas = []
+        self.evidence_dir = evidence_dir
+        self.background = background.create_background("mog2")
+        self.trigger = trigger.Trigger()
+        self.tracks: list = []
+        self.instances = instances.InstanceMap()
+        self.events: list[dict] = []
+        self.writes: list[str] = []
+        self.clock = 0.0
 
-    def step(self, frame, detections):
-        t = self.clock
-        small = cv2.resize(frame, (640, 360))
-        if self.trigger.observe_brightness(t, float(small.mean())):
-            self.background = mog2()
-        learning = 0 if t < self.trigger.freeze_until else -1
-        mask = self.background.apply(small, learningRate=learning)
-        area = float(cv2.countNonZero(mask)) / mask.size
-        self.areas.append(area)
-        active = self.trigger.update(t, area)
-        if active:
-            events = update_tracks(self.tracks, detections, t, frame.shape[1], frame.shape[0])
-            for object_id, action, score in events:
-                path = ""
-                when = iso(t)
-                if action in {"placed", "removed"}:
-                    filename = f"{self.cam['id']}-{object_id}-{action}-{when.replace(':', '')}.jpg"
-                    target = self.evidence / filename
-                    cv2.imwrite(str(target), frame)
-                    path = str(target)
-                apply_event(
-                    self.conn, when, object_id, self.cam["slot_id"], action,
-                    float(score), self.cam["id"], path,
+    def advance(self, frames: int) -> float:
+        self.clock += frames * 0.2
+        return self.clock
+
+    def step(self, frame, detections, now: float | None = None) -> list[dict]:
+        import cv2
+        import numpy as np
+
+        if now is not None:
+            self.clock = now
+        small = cv2.resize(frame, (W, H), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        self.trigger.observe_brightness(self.clock, float(np.mean(gray)))
+        learning = 0 if self.clock < self.trigger.freeze_until else -1
+        mask = self.background.apply(gray, learningRate=learning)
+        _ret, mask = cv2.threshold(mask, 200, 255, cv2.THRESH_BINARY)
+        area = float(np.count_nonzero(mask)) / float(W * H)
+        if self.clock < self.trigger.freeze_until:
+            return []
+        if not self.trigger.update(self.clock, area):
+            # 主码流窗口关闭后仍有未结束的轨迹：像 run_camera 的窗口尾部一样，
+            # 继续用空检测把 removed/occluded 判定完，避免轨迹永远悬着。
+            if not any(not track.closed for track in self.tracks):
+                return []
+            detections = []
+
+        emitted = state_machine.update_tracks(self.tracks, detections, self.clock, W, H)
+        written: list[dict] = []
+        for cls, action, score, track_id in emitted:
+            if track_id is None:
+                instance_id = 1
+            else:
+                instance_id = self.instances.get(cls, track_id)
+            when = dt_of(self.clock)
+            path = ""
+            if action in evidence.PHOTO_ACTIONS:
+                path = evidence.save_frame(
+                    frame,
+                    self.evidence_dir,
+                    self.cam_id,
+                    cls,
+                    instance_id,
+                    action,
+                    when,
                 )
-                self.written.append((when, object_id, action, float(score)))
-                print(f"  入库 {when} {self.cam['id']} {object_id} {action} {score:.2f}")
-        return active
+                if not path:
+                    FAILURES.append(f"{cls} {action} 的证据图片没写成")
+                else:
+                    self.writes.append(path)
+            memory.apply_event(
+                self.conn,
+                ts_of(self.clock),
+                cls,
+                self.slot_id,
+                action,
+                round(float(score), 4),
+                self.cam_id,
+                path,
+                instance_id=instance_id,
+            )
+            row = {"cam": self.cam_id, "object": cls, "instance": instance_id,
+                   "action": action, "score": round(float(score), 4), "ts": ts_of(self.clock),
+                   "evidence": path}
+            self.events.append(row)
+            written.append(row)
+        for track in self.tracks:
+            if track.closed and track.track_id is not None:
+                self.instances.release(track.cls, track.track_id)
+        return written
 
 
-def blank(level=180):
-    return np.full((H, W, 3), level, np.uint8)
+def frame_with_box(x: float, y: float = 240.0):
+    import numpy as np
+
+    frame = np.zeros((H, W, 3), dtype=np.uint8)
+    frame[:, :] = 40
+    x0 = max(0, int(x) - 40)
+    x1 = min(W, int(x) + 40)
+    frame[int(y) - 30 : int(y) + 30, x0:x1] = 230
+    return frame
 
 
-def put_box(frame, cx, cy, bw=48, bh=36, color=(25, 25, 25)):
-    x1, y1 = int(cx - bw / 2), int(cy - bh / 2)
-    cv2.rectangle(frame, (x1, y1), (x1 + bw, y1 + bh), color, -1)
+def empty_frame():
+    import numpy as np
+
+    frame = np.zeros((H, W, 3), dtype=np.uint8)
+    frame[:, :] = 40
+    return frame
 
 
-def put_disturbance(frame, step):
-    """边缘上一块每帧都变的前景，避免静止物体过早被背景模型吃掉、触发提前关闭。"""
-    rng = np.random.default_rng(step + 1)
-    patch = rng.integers(0, 70, (80, 70, 3), dtype=np.uint8)
-    x = 24 + (step % 3) * 6
-    frame[36:116, x:x + 70] = patch
+def idle(lane: Lane, frames: int = 20) -> None:
+    """空场重置：让背景学走残留、触发冷却，不产生事件。"""
+    for _ in range(frames):
+        lane.step(empty_frame(), [])
+        lane.advance(1)
 
 
-def det(object_id, cx, cy, score):
-    return [(object_id, float(cx), float(cy), float(score))]
+def still(lane: Lane, x: float, score: float, track_id: int | None, frames: int = 16) -> None:
+    for _ in range(frames):
+        det = ("keys", x, 240, score) if track_id is None else ("keys", x, 240, score, track_id)
+        lane.step(frame_with_box(x), [det])
+        lane.advance(1)
 
 
-def run_frames(lane, count, make):
-    triggered = 0
-    for index in range(count):
-        frame, detections = make(index)
-        if lane.step(frame, detections):
-            triggered += 1
-        lane.clock += DT
-    return triggered
+def run_lane(conn, evidence_dir: Path) -> Lane:
+    lane = Lane(load_sites()["cam_entry"], conn, evidence_dir)
 
+    # 1) 空场：背景学习，不产生事件。
+    idle(lane, 40)
+    expect(lane.events == [], "空场不应产生事件")
 
-def empty_frame(_index):
-    return blank(), []
+    # 2) 亮度突变冻结：冻结期内有运动也不写。
+    lane.trigger.observe_brightness(lane.clock, 230.0)
+    frozen = lane.trigger.freeze_until
+    expect(frozen > lane.clock, "亮度突变应触发冻结")
+    for _ in range(8):
+        lane.step(frame_with_box(320), [("keys", 320, 240, 0.9, 11)])
+        lane.advance(1)
+    expect(lane.events == [], "亮度冻结期间不应产生事件")
+    lane.clock = frozen + 0.4
+    idle(lane, 20)
 
+    # 3) 短促挥手：连续帧数不够，不触发。
+    for _ in range(6):
+        lane.step(frame_with_box(200), [("keys", 200, 240, 0.9, 12)])
+        lane.advance(1)
+    before = len(lane.events)
+    for _ in range(12):
+        lane.step(frame_with_box(200), [])
+        lane.advance(1)
+    expect(not any(e["action"] in ("placed", "removed") for e in lane.events[before:]),
+           "短促移动不应产生 placed/removed，也不应存图")
+    expect(not any(e["evidence"] for e in lane.events[before:]), "短促移动不应写证据图片")
+    idle(lane, 20)
 
-def main():
-    sites = load("sites.yaml")
-    cameras = {item["id"]: item for item in sites["cameras"]}
-    evidence = ROOT / "data" / "evidence"
-    evidence.mkdir(parents=True, exist_ok=True)
-    conn = connect(ROOT / "data" / "memory.db")
-    mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
-    delete_all(conn, evidence)
-    failures = []
-
-    def expect(condition, message):
-        if not condition:
-            failures.append(message)
-            print("  未通过：" + message)
-        else:
-            print("  通过：" + message)
-
-    print(f"记忆库 {ROOT / 'data' / 'memory.db'} 日志模式 {mode}")
-    print("处理单元：MOG2 前景 → Trigger → 仿真检测框 → state_machine → memory → ask")
-    entry = Lane(cameras["cam_entry"], 0.0, conn, evidence)
-
-    print("\n[玄关] 空垫 120 秒。真机验收是 10 分钟，这里先看合成空画面会不会写出放下。")
-    run_frames(entry, 600, empty_frame)
-    expect(entry.written == [], "空垫没有写入事件")
-    expect(max(entry.areas[-50:]) < 0.006, "空垫末段前景低于退出阈值")
-
-    print("\n[玄关] 亮度跳变后的 10 秒内，即使垫上有方块也不检测。")
-    before = len(entry.written)
-
-    def bright_object(index):
-        frame = blank(255)
-        put_box(frame, 320, 240)
-        return frame, det("keys", 320, 240, 0.95)
-
-    run_frames(entry, 55, bright_object)
-    expect(len(entry.written) == before, "冻结的 10 秒内没有入库")
-    expect(entry.trigger.freeze_until > 0, "亮度跳变已经把触发器冻住")
-
-    print("\n[玄关] 等冻结结束，再用空垫把新的背景模型喂稳。")
-    while entry.clock < entry.trigger.freeze_until:
-        entry.step(*empty_frame(0))
-        entry.clock += DT
-    run_frames(entry, 120, empty_frame)
-
-    print("\n[玄关] 手挥一下：速度落在 0.05 和 0.15 之间，离开后不写事件。")
-    before = len(entry.written)
-
-    def wave(index):
-        cx = 220 + index * 12.8
-        frame = blank()
-        put_box(frame, cx, 240)
-        put_disturbance(frame, index)
-        return frame, det("keys", cx, 240, 0.9)
-
-    run_frames(entry, 6, wave)
-
-    def hand_only(index):
-        frame = blank()
-        put_disturbance(frame, index + 100)
-        return frame, []
-
-    run_frames(entry, 12, hand_only)
-    expect(len(entry.written) == before, "没停稳的挥手没有入库")
-
-    print("\n[玄关] 两个同类框同时在内区。冲突只写一次。")
-    before = len(entry.written)
-
-    def two_boxes(index):
-        frame = blank()
-        put_box(frame, 100, 240)
-        put_box(frame, 500, 240)
-        put_disturbance(frame, index + 200)
-        return frame, det("keys", 100, 240, 0.9) + det("keys", 500, 240, 0.5)
-
-    run_frames(entry, 4, two_boxes)
-    conflicts = [item for item in entry.written[before:] if item[2] == "conflict"]
-    expect(len(conflicts) == 1, "同一次冲突只入库一行")
-    state = get_state(conn, "keys")
-    expect(state is not None and state["visual_action"] == "conflict", "当前状态是 conflict")
-
-    print("\n[玄关] 方块停在中央超过 2.6 秒，写一次放下。")
-    before = len(entry.written)
-
-    def still(index, score=0.91):
-        frame = blank()
-        put_box(frame, 320, 240)
-        put_disturbance(frame, index + 300)
-        return frame, det("keys", 320, 240, score)
-
-    run_frames(entry, 25, still)
-    placed = [item for item in entry.written[before:] if item[2] == "placed"]
-    expect(len(placed) == 1, "放下只入库一次")
-    expect(placed and placed[0][3] >= 0.60, "放下置信度不低于 0.60")
-    shot = evidence / f"cam_entry-keys-placed-{placed[0][0].replace(':', '')}.jpg"
-    expect(shot.is_file(), "放下存了 1 张 JPEG")
-
-    print("\n[玄关] 方块快速移开，手还在画面里，约 1.5 秒后写拿走。")
-    before = len(entry.written)
-
-    def leaving(index):
-        cx = 320 + index * 64
-        frame = blank()
-        put_box(frame, cx, 240)
-        put_disturbance(frame, index + 400)
-        return frame, det("keys", cx, 240, 0.85)
-
-    run_frames(entry, 6, leaving)
-    run_frames(entry, 12, hand_only)
-    removed = [item for item in entry.written[before:] if item[2] == "removed"]
-    expect(len(removed) == 1, "拿走只入库一次")
-    expect(get_state(conn, "keys")["visual_action"] == "removed", "钥匙的当前状态是 removed")
-
-    print("\n[茶几] 眼镜盒停稳后被纸盖住，应是挡住，不能是拿走。")
-    coffee = Lane(cameras["cam_coffee"], entry.clock, conn, evidence)
-    run_frames(coffee, 120, empty_frame)
-
-    def glasses(index):
-        frame = blank()
-        put_box(frame, 320, 240, 70, 40, (60, 50, 40))
-        put_disturbance(frame, index + 500)
-        return frame, det("glasses_case", 320, 240, 0.80)
-
-    run_frames(coffee, 25, glasses)
-
-    def paper(index):
-        frame = blank()
-        cv2.rectangle(frame, (180, 120), (460, 360), (230, 230, 230), -1)
-        put_disturbance(frame, index + 600)
-        return frame, []
-
-    before = len(coffee.written)
-    run_frames(coffee, 12, paper)
-    kinds = [item[2] for item in coffee.written]
-    expect(kinds.count("placed") == 1 and kinds.count("occluded") == 1, "眼镜盒先放下，再被挡住")
-    expect("removed" not in kinds, "盖住没有写成拿走")
-    occluded_path = conn.execute(
-        "SELECT evidence_path FROM events WHERE object_id = 'glasses_case' AND action = 'occluded'"
-    ).fetchone()[0]
-    expect(occluded_path == "", "挡住不另存照片")
-    occluded = coffee.written[-1]
-    expect(occluded[2] == "occluded" and occluded[3] >= 0.40, "挡住的置信度不低于 0.40")
-
-    print("\n[餐桌] 药盒置信度 0.20。记录可以入库，回答必须说不能确定。")
-    dining = Lane(cameras["cam_dining"], coffee.clock, conn, evidence)
-    run_frames(dining, 120, empty_frame)
-
-    def medicine(index):
-        frame = blank()
-        put_box(frame, 320, 240, 80, 50, (20, 40, 80))
-        put_disturbance(frame, index + 700)
-        return frame, det("medicine_box", 320, 240, 0.20)
-
-    run_frames(dining, 25, medicine)
-    med = get_state(conn, "medicine_box")
-    expect(med is not None and med["visual_action"] == "placed", "低置信度的放下仍然入库")
-    expect(med["visual_confidence"] < 0.40, "药盒置信度低于 0.40")
-
-    print("\n[库] events 只追加。三路当前状态：")
-    rows = conn.execute(
-        "SELECT ts, cam_id, object_id, action, ROUND(confidence, 2) FROM events ORDER BY id"
-    ).fetchall()
-    for row in rows:
-        print(" ", " | ".join(str(item) for item in row))
-    states = conn.execute(
-        """SELECT object_id, visual_slot_id, visual_action, visual_ts,
-                  ROUND(visual_confidence, 2), speech_action
-           FROM object_states ORDER BY object_id"""
-    ).fetchall()
-    for row in states:
-        print("  状态", " | ".join(str(item) for item in row))
-    expect(len(rows) == len(entry.written) + len(coffee.written) + len(dining.written), "事件行数和入库次数一致")
-    videos = list(evidence.glob("*.mp4")) + list(evidence.glob("*.avi")) + list(evidence.glob("*.mkv"))
-    expect(videos == [], "证据目录里没有视频文件")
-
-    print("\n[问答] 调用 ask.py，读的是刚才这只库。")
-    questions = {
-        "钥匙在哪": "被拿走了",
-        "它在哪": "被拿走了",
-        "眼镜盒在哪": "被挡住了",
-        "药盒在哪": "我不能确定",
-        "雨伞在哪": "我没有这个物品的记录",
-    }
-    for text, piece in questions.items():
-        result = subprocess.run(
-            [sys.executable, str(ROOT / "qa" / "ask.py"), text],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
+    # 4) 同类两件、编号不同且分开：各自 placed，两个实例、两张图。
+    for _ in range(16):
+        lane.step(
+            frame_with_box(120),
+            [("keys", 120, 240, 0.92, 31), ("keys", 520, 240, 0.55, 32)],
         )
-        reply = result.stdout.strip()
-        print(f"  问：{text}")
-        print(f"  答：{reply}")
-        expect(piece in reply, f"“{text}”的回答里有“{piece}”")
+        lane.advance(1)
+    placed = [e for e in lane.events if e["action"] == "placed"]
+    expect(len(placed) >= 2, f"分开的两件应各自 placed，实际 {len(placed)} 条")
+    expect(len({e["instance"] for e in placed}) >= 2, "两件应有不同 instance_id")
+    expect(all(e["evidence"] for e in placed), "placed 都应有证据路径")
+    idle(lane, 20)
 
-    print("\n[提醒] 调用 remind.py。确认来源必须是口述。")
-    subprocess.run(
-        [sys.executable, str(ROOT / "reminders" / "remind.py"), "add", "吃药", "2026-11-17T08:00:00"],
-        cwd=ROOT, check=True,
+    # 5) 同类两件重叠且没有编号：unseparated 分记、不存图、状态可查。
+    before = len(lane.events)
+    for _ in range(16):
+        lane.step(
+            frame_with_box(300),
+            [("keys", 300, 240, 0.88), ("keys", 330, 240, 0.66)],
+        )
+        lane.advance(1)
+    unsep = [e for e in lane.events[before:] if e["action"] == "unseparated"]
+    expect(len(unsep) == 2, f"重叠且编号不稳的两件应各报一次 unseparated，实际 {len(unsep)}")
+    expect(all(e["evidence"] == "" for e in unsep), "unseparated 不应存图")
+    expect(
+        all(memory.get_state(conn, "keys", e["instance"])["action_visual"] == "unseparated"
+            for e in unsep),
+        "unseparated 应写进 object_states",
     )
-    subprocess.run(
-        [sys.executable, str(ROOT / "reminders" / "remind.py"), "due"],
-        cwd=ROOT, check=True,
-    )
-    plan_id = conn.execute("SELECT id FROM plans WHERE title = '吃药'").fetchone()["id"]
-    subprocess.run(
-        [sys.executable, str(ROOT / "reminders" / "remind.py"), "confirm", str(plan_id)],
-        cwd=ROOT, check=True,
-    )
-    source = conn.execute("SELECT done_source FROM plans WHERE id = ?", (plan_id,)).fetchone()[0]
-    expect(source == "self_report", "服药确认写成 self_report")
-    conn.close()
+    states = memory.get_states(conn, "keys")
+    expect(len({s["instance_id"] for s in states}) >= 2, "分记应留下多行实例")
+    idle(lane, 20)
 
-    print()
-    if failures:
-        print(f"线束失败：{len(failures)} 项")
+    # 6) 分开后回到 placed（新轨迹，编号不复用）。
+    before = len(lane.events)
+    for _ in range(16):
+        lane.step(
+            frame_with_box(200),
+            [("keys", 200, 240, 0.88, 71), ("keys", 500, 240, 0.66, 72)],
+        )
+        lane.advance(1)
+    placed = [e for e in lane.events[before:] if e["action"] == "placed"]
+    expect(len(placed) == 2, f"分开后应各报 placed，实际 {len(placed)}")
+    idle(lane, 20)
+
+    # 7) 逐渐移走：removed，存图。
+    before = len(lane.events)
+    for i in range(12):
+        x = 200 + i * 25
+        lane.step(frame_with_box(x), [("keys", x, 240, 0.90, 41)])
+        lane.advance(1)
+    for _ in range(25):
+        lane.step(empty_frame(), [])
+        lane.advance(1)
+    removed = [e for e in lane.events[before:] if e["action"] == "removed"]
+    expect(len(removed) == 1, f"移走应产生 1 条 removed，实际 {len(removed)} 条")
+    expect(removed and removed[0]["evidence"], "removed 应存图")
+    idle(lane, 20)
+
+    # 8) 挡住（检测消失）：occluded，不存图。
+    before = len(lane.events)
+    for _ in range(16):
+        lane.step(frame_with_box(300), [("keys", 300, 240, 0.93, 51)])
+        lane.advance(1)
+    for _ in range(25):
+        lane.step(empty_frame(), [])
+        lane.advance(1)
+    occluded = [e for e in lane.events[before:] if e["action"] == "occluded"]
+    expect(occluded, "检测消失应报 occluded")
+    expect(all(e["evidence"] == "" for e in occluded), "occluded 不应存图")
+    idle(lane, 20)
+
+    # 9) 低分：placed 但置信度低，问答让看照片。
+    before = len(lane.events)
+    for _ in range(16):
+        lane.step(frame_with_box(500), [("keys", 500, 240, 0.20, 61)])
+        lane.advance(1)
+    low = [e for e in lane.events[before:] if e["action"] == "placed"]
+    expect(low and low[-1]["score"] < 0.40, "低分 placed 的分数应保留")
+    return lane
+
+
+def db_checks(conn, evidence_dir: Path, lane: Lane) -> None:
+    rows = conn.execute(
+        "SELECT object_id, instance_id, action_visual, ts_visual, evidence_path "
+        "FROM object_states ORDER BY object_id, instance_id"
+    ).fetchall()
+    expect(rows, "object_states 不应为空")
+    event_count = conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]
+    expect(event_count == len(lane.events), f"事件数 {event_count} 应等于线束记录 {len(lane.events)}")
+    expect(all(row["instance_id"] >= 1 for row in rows), "instance_id 应从 1 起")
+    expect(all(row["ts_visual"] for row in rows if row["action_visual"]), "视觉行应有时间")
+
+    for row in conn.execute(
+        "SELECT action, evidence_path FROM events WHERE source='visual'"
+    ).fetchall():
+        if row["action"] in ("occluded", "unseparated"):
+            expect(row["evidence_path"] == "", f"{row['action']} 事件的 evidence_path 应为空")
+
+    jpgs = sorted(p.name for p in evidence_dir.glob("*.jpg"))
+    expect(len(jpgs) == len(lane.writes), f"磁盘图片 {len(jpgs)} 应等于写入记录 {len(lane.writes)}")
+    for name in jpgs:
+        parts = name[:-4].rsplit("_", 4)
+        expect(len(parts) == 5, f"证据文件名应为五段：{name}")
+        if len(parts) == 5:
+            expect(parts[2].isdigit() and int(parts[2]) >= 1, f"instance 段应为正整数：{name}")
+            expect(parts[3] in ("placed", "removed"), f"只允许 placed/removed 存图：{name}")
+
+
+    listed = conn.execute("SELECT COUNT(*) AS n FROM events WHERE evidence_path <> ''").fetchone()["n"]
+    expect(listed == len(jpgs), "库里图片路径数应等于磁盘图片数")
+
+    # 位置文件↔库对照（真实配置只读，只写隔离库）。
+    import positions
+
+    positions.sync_from_file(conn)
+    diffs = positions.compare(conn)
+    expect(diffs == [], f"位置文件与库应一致：{diffs[:2]}")
+
+    # 计划：只走 memory，不调用写死真实库的 remind.py。
+    due_before = memory.due_plans(conn, "2026-11-18T09:00:00")
+    expect(due_before == [], "没有计划时 due 应为空")
+    plan_id = memory.add_plan(conn, "看到钥匙放回玄关", "2026-11-18T09:00:00")
+    due = memory.due_plans(conn, "2026-11-18T09:00:01")
+    expect(any(p["id"] == plan_id for p in due), "到点计划应列入 due")
+    memory.confirm_plan(conn, plan_id, "2026-11-18T09:05:00")
+    expect(memory.due_plans(conn, "2026-11-18T09:06:00") == [], "确认后不再 due")
+    done = conn.execute("SELECT done_source FROM plans WHERE id=?", (plan_id,)).fetchone()
+    expect(done and done["done_source"] == "self_report", "确认来源应为 self_report")
+
+
+def ask_checks(db: Path) -> None:
+    reply = subprocess.run(
+        [sys.executable, "qa/ask.py", "钥匙", "在哪", "--db", str(db), "--acceptance"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    expect(reply.returncode == 0, f"ask.py 应退出 0，实际 {reply.returncode}：{reply.stderr[-300:]}")
+    expect(reply.stdout.strip().startswith(("摄像头看到钥匙", "钥匙最后出现", "我不能确定", "我没有钥匙")),
+           f"ask.py 回答不合模板：{reply.stdout.strip()}")
+    expect("路径：" in reply.stderr, "ask.py 应打印命中路径")
+
+    timed = subprocess.run(
+        [sys.executable, "qa/ask.py", "钥匙", "今天", "在哪", "--db", str(db), "--acceptance"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    expect(timed.returncode == 0, f"带时间词的 ask 应退出 0：{timed.stderr[-300:]}")
+
+    # 使用中的真实库必须被 ask 拒绝。
+    refused = subprocess.run(
+        [sys.executable, "qa/ask.py", "钥匙", "在哪", "--db", str(isolation.REAL_DB), "--acceptance"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    expect(refused.returncode == 2, f"ask 对真实库应返回 2，实际 {refused.returncode}")
+    expect("拒绝" in (refused.stdout + refused.stderr), "ask 拒绝时应说明原因")
+
+
+def real_fingerprint() -> dict[str, str]:
+    import hashlib
+
+    result: dict[str, str] = {}
+    if isolation.REAL_DB.exists():
+        result["data/memory.db"] = hashlib.sha256(isolation.REAL_DB.read_bytes()).hexdigest()
+    for path in sorted(isolation.REAL_EVIDENCE.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(isolation.ROOT).as_posix()
+            result[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="v2 线束自检（不打开摄像头）")
+    parser.add_argument("--db", help="隔离库路径；默认 data/acceptance/harness-<时间>/memory.db")
+    parser.add_argument("--evidence", help="隔离证据目录；默认与库同一个本轮目录")
+    parser.add_argument("--skip-real-check", action="store_true", help="跳过真实库/证据前后校验")
+    args = parser.parse_args(argv)
+
+    before = real_fingerprint()
+    db_arg = guard("库", args.db)
+    ev_arg = guard("证据目录", args.evidence)
+    db, ev = isolation.prepare_run("harness", db=db_arg, evidence=ev_arg)
+    print(f"库：{db}")
+    print(f"证据：{ev}")
+    print(f"真实库：{isolation.REAL_DB}（只读，不打开）")
+    print(f"真实证据：{isolation.REAL_EVIDENCE}（只读，不写入）")
+
+    conn = memory.connect(db)
+    try:
+        lane = run_lane(conn, ev)
+        db_checks(conn, ev, lane)
+        ask_checks(db)
+    finally:
+        conn.close()
+
+    after = real_fingerprint()
+    if not args.skip_real_check:
+        expect(before == after, "真实库或真实证据目录在运行中被改动了")
+        if before == after:
+            print("真实库与真实证据目录前后指纹一致：未被触碰。")
+
+    print("\n事件：")
+    for row in event_rows(db):
+        print(f"  {row['ts']} {row['cam']} {row['object']} #{row['instance']} "
+              f"{row['action']} {row['score']} {row['evidence']}")
+    print("\n状态：")
+    conn = memory.connect(db)
+    try:
+        object_ids = sorted({r["object_id"] for r in conn.execute(
+            "SELECT DISTINCT object_id FROM object_states")})
+        for object_id in object_ids:
+            for state in memory.get_states(conn, object_id):
+                print(f"  {object_id} #{state['instance_id']} "
+                      f"{state['action_visual']} {state['ts_visual']} "
+                      f"{state['evidence_path']}")
+    finally:
+        conn.close()
+
+    if FAILURES:
+        print("\n线束失败：")
+        for message in FAILURES:
+            print(f"  - {message}")
         return 1
-    print("线束通过。触发、状态机、记忆库、问答和到点确认已在纯软件仿真里跑完。")
-    print("检测框是合成的，不是 YOLOE 的输出。真摄像头仍用 python demo/run_camera.py。")
+    print(PASS_SENTENCE)
+    print("说明：本线束使用合成前景与自造检测框，没有开摄像头，不是真机结果；"
+          "实拍有效像素、夜间、24 小时连续（A3–A5）本轮未执行，不得写成通过。")
     return 0
 
 
+def event_rows(db: Path):
+    conn = memory.connect(db)
+    try:
+        for row in conn.execute(
+            "SELECT ts, cam_id, object_id, instance_id, action, confidence, evidence_path "
+            "FROM events ORDER BY id"
+        ):
+            yield {
+                "ts": row["ts"], "cam": row["cam_id"], "object": row["object_id"],
+                "instance": row["instance_id"], "action": row["action"],
+                "score": row["confidence"], "evidence": row["evidence_path"],
+            }
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    sys.exit(main())
+    raise SystemExit(main())

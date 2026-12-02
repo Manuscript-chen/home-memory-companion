@@ -20,7 +20,7 @@ def load_settings(path):
         "new_track_thresh": float(raw["new_track_thresh"]),
         "track_buffer": int(raw["track_buffer"]),
         "match_thresh": float(raw["match_thresh"]),
-        "fuse_score": bool(raw.get("fuse_score", True)),
+        "fuse_score": bool(raw.get("fuse_score", False)),  # 缺省按关，和 bytetrack.yaml 一致
         "second_cost_limit": 0.5,
     }
 

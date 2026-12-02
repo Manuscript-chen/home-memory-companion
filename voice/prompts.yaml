@@ -1,0 +1,36 @@
+# 节点 I 的提示句与故障句候选（项目说明书.md:944，Q-I-05 未裁定）。
+#
+# 每句都标 approved: false 与 pending: Q-I-05：代码只读，不擅自改写成正式话术。
+# 默认配置下 voice.voice_session 不朗读未批准句，只在控制台显示、并把 key 记进
+# 本轮轨迹；只有显式 allow_unapproved_prompts=True（开发自测）才会念出来。
+#
+# 故障句不得让人听成“没有这件东西的记录”（项目说明书.md:904）。
+
+version: 1
+pending: Q-I-05
+
+prompts:
+  not_heard:
+    text: 没听清，请按住按钮，再说一次。
+    approved: false
+    pending: Q-I-05
+  heard_nothing:
+    text: 这一段没有声音，请按住按钮再说一次。
+    approved: false
+    pending: Q-I-05
+  too_long:
+    text: 说得太长，我这一段没有听全，请松开后再说一次。
+    approved: false
+    pending: Q-I-05
+  service_error:
+    text: 这台机器现在答不上来，跟有没有记下东西不是一回事，请稍后再试。
+    approved: false
+    pending: Q-I-05
+  not_ready:
+    text: 语音还没有准备好，请家里人看一下。
+    approved: false
+    pending: Q-I-05
+  cancelled:
+    text: 这一句不要了。
+    approved: false
+    pending: Q-I-05
